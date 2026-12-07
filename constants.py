@@ -27,13 +27,13 @@ COUNTRY_FLAGS = {
 MSK = datetime.timezone(datetime.timedelta(hours=3))
 
 SESSION_TITLES = {
-    "FirstPractice": "🟢 Практика 1 (FP1)",
-    "SecondPractice": "🟡 Практика 2 (FP2)",
-    "ThirdPractice": "🟠 Практика 3 (FP3)",
-    "SprintQualifying": "🔴 Спринт-квалификация",
-    "Sprint": "🏎 Спринт",
-    "Qualifying": "🔵 Квалификация",
-    "Race": "🏁 Гонка",
+    "FirstPractice": "Практика 1 (FP1)",
+    "SecondPractice": "Практика 2 (FP2)",
+    "ThirdPractice": "Практика 3 (FP3)",
+    "SprintQualifying": "Спринт-квалификация",
+    "Sprint": "Спринт",
+    "Qualifying": "Квалификация",
+    "Race": "Гонка",
 }
 
 TIMING_LABELS = {

@@ -9,6 +9,57 @@ import main
 
 
 class ResultCardsTest(unittest.IsolatedAsyncioTestCase):
+    async def test_notification_photo_changes_with_saved_subscription(self):
+        call = AsyncMock()
+        call.from_user.id = 123
+        state = {"is_subscribed": False}
+
+        async def set_subscription(user_id, enabled):
+            self.assertEqual(user_id, 123)
+            state["is_subscribed"] = enabled
+            return enabled
+
+        with (
+            patch.object(main.db, "get_user", side_effect=lambda _: state.copy()),
+            patch.object(main.db, "set_subscription", side_effect=set_subscription),
+        ):
+            await main.user_notifications(call)
+            await main.subscribe(call)
+            await main.unsubscribe(call)
+
+        updates = [entry.kwargs for entry in call.message.edit_media.await_args_list]
+        self.assertEqual(len(updates), 3)
+        self.assertEqual(
+            [update["reply_markup"].inline_keyboard[0][0].callback_data for update in updates],
+            ["subscribe", "unsubscribe", "subscribe"],
+        )
+        images = [update["media"].media.data for update in updates]
+        self.assertNotEqual(images[0], images[1])
+        self.assertEqual(images[0], images[2])
+        self.assertIn("<b>Подписаны</b>", updates[1]["media"].caption)
+
+    async def test_start_sends_menu_photo_for_next_race(self):
+        message = AsyncMock()
+        message.from_user = None
+        race = {
+            "round": "6",
+            "raceName": "Monaco Grand Prix",
+            "date": "2099-06-07",
+            "time": "13:00:00Z",
+            "Circuit": {"circuitId": "monaco", "circuitName": "Circuit de Monaco"},
+        }
+        response = {"MRData": {"RaceTable": {"Races": [race]}}}
+        with patch.object(main.api_client, "get_races_data", return_value=response):
+            await main.cmd_start(message)
+        message.answer_photo.assert_awaited_once()
+        message.edit_media.assert_not_awaited()
+        kwargs = message.answer_photo.call_args.kwargs
+        self.assertIn("Ближайший этап", kwargs["caption"])
+        self.assertEqual(
+            [row[0].callback_data for row in kwargs["reply_markup"].inline_keyboard],
+            ["races", "notifications", "help"],
+        )
+
     async def test_results_buttons_attach_png_and_keep_caption(self):
         for qualifying in (False, True):
             with self.subTest(qualifying=qualifying):

@@ -7,7 +7,7 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter, TelegramAPIError
 import db
 import api_client
-from constants import COUNTRY_FLAGS, SESSION_TITLES
+from constants import SESSION_TITLES
 from utils import (
     parse_session_datetime,
     format_msk_time,
@@ -53,15 +53,14 @@ def build_reminder_text(
     session_dt: datetime.datetime,
     time_label: str,
 ) -> str:
-    flag = COUNTRY_FLAGS.get(country, "🏎")
     session_title = SESSION_TITLES.get(session_key, session_key)
     msk_time = format_msk_time(session_dt)
     return (
-        f"⏰ <b>Напоминание о F1!</b>\n\n"
-        f"{flag} <b>{race_name}</b>\n"
-        f"📍 {locality}, {country}\n"
-        f"🏎 Сессия: <b>{session_title}</b>\n"
-        f"📅 Начало: <b>{msk_time}</b> ({time_label})\n"
+        f"<b>Напоминание о F1</b>\n\n"
+        f"<b>{race_name}</b>\n"
+        f"{locality}, {country}\n"
+        f"Сессия: <b>{session_title}</b>\n"
+        f"Начало: <b>{msk_time}</b> ({time_label})\n"
     )
 
 

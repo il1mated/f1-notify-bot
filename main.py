@@ -5,7 +5,7 @@ import datetime
 import re
 from html import escape, unescape
 from dotenv import load_dotenv
-from aiohttp import web
+from aiohttp import ClientError, web
 
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram import F, Router, Bot, Dispatcher, types
@@ -13,12 +13,12 @@ from aiogram.filters import CommandStart
 from aiogram.enums import ParseMode, ButtonStyle
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters.callback_data import CallbackData
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 
 import db
 import scheduler
 import api_client
-from result_cards import render_race_cover, render_result_card
+from result_cards import render_help_cover, render_race_cover, render_result_card, render_summary_cover
 from constants import (
     COUNTRY_FLAGS,
     TIMING_LABELS,
@@ -77,24 +77,65 @@ async def show_text_panel(message, text, markup):
         await message.edit_text(text, **options)
 
 
-async def show_photo_panel(message, text, markup, renderer, *args):
+async def show_photo_panel(message, text, markup, renderer, *args, send=False):
     plain_text = unescape(re.sub(r"<[^>]+>", "", text))
     if len(plain_text.encode("utf-16-le")) // 2 <= 1024:
         try:
             png = await asyncio.to_thread(renderer, *args)
             if png:
+                photo = types.BufferedInputFile(png, filename="f1-card.png")
+                if send:
+                    await message.answer_photo(photo, caption=text, reply_markup=markup, parse_mode=ParseMode.HTML)
+                    return
                 await message.edit_media(
                     media=types.InputMediaPhoto(
-                        media=types.BufferedInputFile(png, filename="f1-card.png"),
+                        media=photo,
                         caption=text,
                         parse_mode=ParseMode.HTML,
                     ),
                     reply_markup=markup,
                 )
                 return
+        except TelegramBadRequest as exc:
+            if "message is not modified" in exc.message:
+                return
+            logging.exception("Could not display the F1 card")
         except (OSError, ValueError, TelegramAPIError):
             logging.exception("Could not display the F1 card")
-    await show_text_panel(message, text, markup)
+    if send:
+        await message.answer(text, reply_markup=markup)
+    else:
+        await show_text_panel(message, text, markup)
+
+
+async def show_main_menu(message, *, send=False):
+    text, markup = get_main_menu_text_and_markup()
+    year = datetime.date.today().year
+    try:
+        data = await asyncio.wait_for(api_client.get_races_data(year), timeout=3)
+    except (ClientError, TimeoutError, ValueError):
+        data = None
+    races = (data or {}).get("MRData", {}).get("RaceTable", {}).get("Races", [])
+    if not races:
+        await show_photo_panel(
+            message, text, markup, render_summary_cover,
+            f"Формула 1 · {year}", "Календарь пока недоступен", "",
+            send=send,
+        )
+        return
+
+    races = sorted(races, key=lambda race: int(race["round"]))
+    upcoming = next((race for race in races if check_race_status(race["date"], race.get("time")) == ""), None)
+    race = upcoming or races[-1]
+    label = "Ближайший этап" if upcoming else "Последний этап сезона"
+    circuit = race["Circuit"]
+    race_time = format_session_datetime(race["date"], race.get("time"))
+    caption = f"<b>{label}</b>\n{escape(race['raceName'])}\n{race_time}"
+    await show_photo_panel(
+        message, caption, markup, render_race_cover,
+        circuit.get("circuitId"), race["raceName"], circuit["circuitName"],
+        year, int(race["round"]), race_time, label, send=send,
+    )
 
 
 @router.message(CommandStart())
@@ -106,8 +147,7 @@ async def cmd_start(message: types.Message):
             created = await db.create_user(user.username, user.first_name, user.last_name, user.id)
             print(f"Зареган ли юзер: {created}")
 
-    text, markup = get_main_menu_text_and_markup()
-    await message.answer(text, reply_markup=markup)
+    await show_main_menu(message, send=True)
 
 
 @router.callback_query(F.data == "races")
@@ -219,19 +259,19 @@ async def get_race_details(callback: types.CallbackQuery, callback_data: RaceCal
     circuit = race["Circuit"]
     race_time = format_session_datetime(race["date"], race.get("time"))
     text = (
-        f"🏁 <a href='{escape(race['url'])}'>{escape(race['raceName'])}</a>\n"
-        f"📍 {escape(location['locality'])}, {escape(location['country'])}\n"
-        f"🏟 <a href='{escape(circuit['url'])}'>{escape(circuit['circuitName'])}</a>\n"
-        f"📅 Гонка: {race_time}\n"
+        f"<b><a href='{escape(race['url'])}'>{escape(race['raceName'])}</a></b>\n"
+        f"{escape(location['locality'])}, {escape(location['country'])}\n"
+        f"<a href='{escape(circuit['url'])}'>{escape(circuit['circuitName'])}</a>\n\n"
+        f"<b>Гонка:</b> {race_time}\n"
     )
 
     sessions = [
-        ("🟢 FP1", race.get("FirstPractice")),
-        ("🟡 FP2", race.get("SecondPractice")),
-        ("🟠 FP3", race.get("ThirdPractice")),
-        ("🔴 Спринт-квалификация", race.get("SprintQualifying")),
-        ("🏎 Спринт", race.get("Sprint")),
-        ("🔵 Квалификация", race.get("Qualifying")),
+        ("FP1", race.get("FirstPractice")),
+        ("FP2", race.get("SecondPractice")),
+        ("FP3", race.get("ThirdPractice")),
+        ("Спринт-квалификация", race.get("SprintQualifying")),
+        ("Спринт", race.get("Sprint")),
+        ("Квалификация", race.get("Qualifying")),
     ]
 
     session_lines = []
@@ -295,7 +335,7 @@ async def get_race_results_handler(callback: types.CallbackQuery, callback_data:
     race = races[0]
     results = race["Results"]
 
-    text = f"🏆 Результаты: {escape(race['raceName'])}\n\n"
+    text = f"<b>Результаты: {escape(race['raceName'])}</b>\n\n"
     rows = []
     for result in results[:10]:  # пока только топ10
         position = str(result["position"])
@@ -326,7 +366,7 @@ async def get_qualifying_results_handler(callback: types.CallbackQuery, callback
     race = races[0]
     results = race["QualifyingResults"]
 
-    text = f"⏱ Квалификация: {escape(race['raceName'])}\n\n"
+    text = f"<b>Квалификация: {escape(race['raceName'])}</b>\n\n"
     rows = []
     for result in results:
         position = str(result["position"])
@@ -342,10 +382,9 @@ async def get_qualifying_results_handler(callback: types.CallbackQuery, callback
 
 @router.callback_query(F.data == "to_menu")
 async def to_menu(callback: types.CallbackQuery):
-    text, markup = get_main_menu_text_and_markup()
     await callback.answer("")
     if callback.message:
-        await callback.message.edit_text(text, reply_markup=markup)
+        await show_main_menu(callback.message)
 
 
 @router.callback_query(F.data == "help")
@@ -353,96 +392,101 @@ async def help_handler(callback: types.CallbackQuery):
     await callback.answer("")
     if callback.message:
         text = (
-            "ℹ️ <b>О боте</b>\n\n"
-            "Этот бот присылает уведомления о сессиях Формулы 1: "
-            "практики, квалификации и гонки.\n\n"
-            "👨‍💻 <b>Разработчики:</b>\n"
-            '• Ilimated — <a href="https://github.com/il1mated">GitHub</a>\n'
-            '• krunpy — <a href="https://github.com/krunpy0">GitHub</a>\n'
+            "<b>О боте</b>\n\n"
+            "Бот присылает уведомления о сессиях Формулы 1.\n\n"
+            "<b>Разработчики:</b>\n"
+            '<a href="https://github.com/il1mated">Ilimated</a> · '
+            '<a href="https://github.com/krunpy0">krunpy</a>'
         )
         builder = InlineKeyboardBuilder()
-        builder.button(text="⬅️ В меню", callback_data="to_menu")
-        await callback.message.edit_text(text, reply_markup=builder.as_markup())
+        builder.button(text="В меню", callback_data="to_menu")
+        await show_photo_panel(callback.message, text, builder.as_markup(), render_help_cover)
 
 
-async def get_notifications_text_and_markup(tg_id: int):
+async def get_notifications_panel(tg_id: int):
     user_data = await db.get_user(tg_id)
     if not user_data:
         builder = InlineKeyboardBuilder()
         builder.button(text="В меню", callback_data="to_menu")
-        return "Пользователь не найден. Нажмите /start", builder.as_markup()
+        return "Пользователь не найден. Нажмите /start", builder.as_markup(), None
 
     is_subscribed = user_data.get("is_subscribed", False)
     notify_timing = user_data.get("notify_timing", "1h")
     notify_sessions = user_data.get("notify_sessions", "main")
 
     timings = parse_notify_timings(notify_timing)
-    status_str = "<b>Подписаны</b> 🔔" if is_subscribed else "<b>Не подписаны</b> 🔕"
+    status_str = "<b>Подписаны</b>" if is_subscribed else "<b>Не подписаны</b>"
     timing_str = format_timings_display(timings)
     sessions_str = SESSIONS_LABELS.get(notify_sessions, notify_sessions)
 
     text = (
-        f"⚙️ <b>Настройки уведомлений</b>\n\n"
+        f"<b>Настройки уведомлений</b>\n\n"
         f"Статус: {status_str}\n"
-        f"⏱ Время: <b>{timing_str}</b>\n"
-        f"🏎 Сессии: <b>{sessions_str}</b>\n\n"
+        f"Время: <b>{timing_str}</b>\n"
+        f"Сессии: <b>{sessions_str}</b>\n\n"
         f"<i>Нажмите кнопки ниже для изменения настроек:</i>"
     )
 
     builder = InlineKeyboardBuilder()
 
     if is_subscribed:
-        builder.button(text="🔴 Отписаться от уведомлений", callback_data="unsubscribe", style=ButtonStyle.DANGER)
+        builder.button(text="Отписаться от уведомлений", callback_data="unsubscribe", style=ButtonStyle.DANGER)
     else:
-        builder.button(text="🟢 Подписаться на уведомления", callback_data="subscribe", style=ButtonStyle.SUCCESS)
+        builder.button(text="Подписаться на уведомления", callback_data="subscribe", style=ButtonStyle.SUCCESS)
 
-    timing_1d_mark = "✅ " if "1d" in timings else ""
-    timing_1h_mark = "✅ " if "1h" in timings else ""
-    timing_15m_mark = "✅ " if "15m" in timings else ""
+    timing_1d_mark = "✓ " if "1d" in timings else ""
+    timing_1h_mark = "✓ " if "1h" in timings else ""
+    timing_15m_mark = "✓ " if "15m" in timings else ""
 
-    builder.button(text=f"{timing_1d_mark}⏱ 1 день", callback_data="set_timing:1d")
-    builder.button(text=f"{timing_1h_mark}⏱ 1 час", callback_data="set_timing:1h")
-    builder.button(text=f"{timing_15m_mark}⏱ 15 мин", callback_data="set_timing:15m")
+    builder.button(text=f"{timing_1d_mark}1 день", callback_data="set_timing:1d")
+    builder.button(text=f"{timing_1h_mark}1 час", callback_data="set_timing:1h")
+    builder.button(text=f"{timing_15m_mark}15 мин", callback_data="set_timing:15m")
 
-    sess_main_mark = "✅ " if notify_sessions == "main" else ""
-    sess_all_mark = "✅ " if notify_sessions == "all" else ""
+    sess_main_mark = "✓ " if notify_sessions == "main" else ""
+    sess_all_mark = "✓ " if notify_sessions == "all" else ""
 
-    builder.button(text=f"{sess_main_mark}🏎 Важные", callback_data="set_sessions:main")
-    builder.button(text=f"{sess_all_mark}🏁 Все сессии", callback_data="set_sessions:all")
+    builder.button(text=f"{sess_main_mark}Важные", callback_data="set_sessions:main")
+    builder.button(text=f"{sess_all_mark}Все сессии", callback_data="set_sessions:all")
 
-    builder.button(text="🔙 В меню", callback_data="to_menu")
+    builder.button(text="В меню", callback_data="to_menu")
 
     builder.adjust(1, 3, 2, 1)
-    return text, builder.as_markup()
+    return text, builder.as_markup(), bool(is_subscribed)
+
+
+async def show_notifications(callback: types.CallbackQuery, toast: str = ""):
+    text, markup, is_subscribed = await get_notifications_panel(callback.from_user.id)
+    await callback.answer(toast if is_subscribed is not None else "")
+    if not callback.message:
+        return
+    if is_subscribed is None:
+        await show_text_panel(callback.message, text, markup)
+        return
+    status = "Вы подписаны" if is_subscribed else "Вы не подписаны"
+    detail = "Бот напомнит о выбранных сессиях" if is_subscribed else "Подпишитесь, чтобы получать напоминания"
+    await show_photo_panel(
+        callback.message, text, markup, render_summary_cover,
+        "Напоминания о гонках", status, detail, is_subscribed,
+    )
 
 
 @router.callback_query(F.data == "notifications")
 async def user_notifications(callback: types.CallbackQuery):
-    user = callback.from_user
-    text, markup = await get_notifications_text_and_markup(user.id)
-    await callback.answer("")
-    if callback.message:
-        await callback.message.edit_text(text=text, reply_markup=markup, parse_mode=ParseMode.HTML)
+    await show_notifications(callback)
 
 
 @router.callback_query(F.data == "subscribe")
 async def subscribe(callback: types.CallbackQuery):
     user = callback.from_user
     await db.set_subscription(user.id, True)
-    text, markup = await get_notifications_text_and_markup(user.id)
-    await callback.answer("Вы подписались на уведомления")
-    if callback.message:
-        await callback.message.edit_text(text=text, reply_markup=markup, parse_mode=ParseMode.HTML)
+    await show_notifications(callback, "Вы подписались на уведомления")
 
 
 @router.callback_query(F.data == "unsubscribe")
 async def unsubscribe(callback: types.CallbackQuery):
     user = callback.from_user
     await db.set_subscription(user.id, False)
-    text, markup = await get_notifications_text_and_markup(user.id)
-    await callback.answer("Вы отписались от уведомлений")
-    if callback.message:
-        await callback.message.edit_text(text=text, reply_markup=markup, parse_mode=ParseMode.HTML)
+    await show_notifications(callback, "Вы отписались от уведомлений")
 
 
 @router.callback_query(F.data.startswith("set_timing:"))
@@ -467,10 +511,7 @@ async def set_timing(callback: types.CallbackQuery):
 
     new_timing_str = serialize_notify_timings(current_timings)
     await db.update_user_settings(user.id, notify_timing=new_timing_str)
-    text, markup = await get_notifications_text_and_markup(user.id)
-    await callback.answer("Настройки времени обновлены")
-    if callback.message:
-        await callback.message.edit_text(text=text, reply_markup=markup, parse_mode=ParseMode.HTML)
+    await show_notifications(callback, "Настройки времени обновлены")
 
 
 @router.callback_query(F.data.startswith("set_sessions:"))
@@ -481,10 +522,7 @@ async def set_sessions(callback: types.CallbackQuery):
         await callback.answer("Некорректное значение сессий", show_alert=True)
         return
     await db.update_user_settings(user.id, notify_sessions=sessions)
-    text, markup = await get_notifications_text_and_markup(user.id)
-    await callback.answer("Виды сессий обновлены")
-    if callback.message:
-        await callback.message.edit_text(text=text, reply_markup=markup, parse_mode=ParseMode.HTML)
+    await show_notifications(callback, "Виды сессий обновлены")
 
 
 # ---------------------------------------------------------------------------
