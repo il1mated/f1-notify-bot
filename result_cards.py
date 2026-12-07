@@ -1,9 +1,12 @@
 import re
+import json
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
+
+ASSETS = Path(__file__).with_name("assets")
 
 
 def format_card_time(timing: str) -> str:
@@ -25,9 +28,53 @@ def format_card_time(timing: str) -> str:
 @lru_cache(maxsize=48)
 def card_font(size: int, weight: int, mono: bool) -> ImageFont.FreeTypeFont:
     family = "GeistMono" if mono else "Geist"
-    font = ImageFont.truetype(Path(__file__).with_name("assets") / f"{family}.ttf", size)
+    font = ImageFont.truetype(ASSETS / f"{family}.ttf", size)
     font.set_variation_by_axes([weight])
     return font
+
+
+@lru_cache(maxsize=1)
+def circuit_outlines():
+    # Source: bacinger/f1-circuits (MIT). Coordinates projected to local metres.
+    return json.loads((ASSETS / "circuit-outlines.json").read_text(encoding="utf-8"))
+
+
+@lru_cache(maxsize=32)
+def render_race_cover(circuit_id, grand_prix, circuit_name, season, round_number, race_time):
+    points = circuit_outlines().get(circuit_id)
+    if not points:
+        return None
+
+    image = Image.new("RGB", (960, 720), "#ffffff")
+    draw = ImageDraw.Draw(image)
+    ink = "#111111"
+    muted = "#4a4a4a"
+    title_size = 62
+    while draw.textlength(grand_prix, font=card_font(title_size, 600, False)) > 884:
+        title_size -= 2
+        if title_size < 24:
+            return None
+    draw.text((38, 65), grand_prix, font=card_font(title_size, 600, False), fill=ink, anchor="lm")
+    draw.text((38, 122), circuit_name, font=card_font(29, 400, False), fill=muted, anchor="lm")
+
+    draw.rounded_rectangle((38, 166, 922, 585), radius=12, outline="#c8c8c8")
+    xs, ys = zip(*points)
+    x_span, y_span = max(xs) - min(xs), max(ys) - min(ys)
+    scale = min(742 / max(x_span, 1), 329 / max(y_span, 1))
+    x_center = (min(xs) + max(xs)) / 2
+    y_center = (min(ys) + max(ys)) / 2
+    track = [(480 + (x - x_center) * scale, 375 + (y - y_center) * scale) for x, y in points]
+    draw.line([*track, track[0]], fill=ink, width=10, joint="curve")
+
+    draw.text((38, 623), "Старт гонки", font=card_font(23, 400, False), fill=muted, anchor="lm")
+    draw.text((38, 664), race_time, font=card_font(31, 600, False), fill=ink, anchor="lm")
+    draw.text(
+        (922, 664), f"{season} / Этап {round_number:02}",
+        font=card_font(25, 400, False), fill=muted, anchor="rm",
+    )
+    output = BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
 
 
 @lru_cache(maxsize=32)

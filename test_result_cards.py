@@ -44,7 +44,7 @@ class ResultCardsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("1:28.000" if qualifying else "1:27:36.635", media.caption)
                 self.assertEqual(kwargs["reply_markup"].inline_keyboard[0][0].callback_data, "race:23")
 
-    async def test_back_from_photo_restores_race_details(self):
+    async def test_back_from_photo_restores_text_for_circuit_without_outline(self):
         call = AsyncMock()
         call.message = main.types.Message(
             message_id=1,
@@ -75,3 +75,36 @@ class ResultCardsTest(unittest.IsolatedAsyncioTestCase):
         answer.assert_awaited_once()
         self.assertIn("Yas Marina", answer.call_args.args[0])
         delete.assert_awaited_once()
+
+    async def test_race_details_attach_circuit_cover_with_navigation(self):
+        call = AsyncMock()
+        race = {
+            "raceName": "Abu Dhabi Grand Prix",
+            "season": "2026",
+            "date": "2026-12-06",
+            "time": "13:00:00Z",
+            "url": "https://example.com/race",
+            "Circuit": {
+                "circuitId": "yas_marina",
+                "circuitName": "Yas Marina Circuit",
+                "url": "https://example.com/circuit",
+                "Location": {"locality": "Abu Dhabi", "country": "UAE"},
+            },
+        }
+        response = {"MRData": {"RaceTable": {"Races": [race]}}}
+        with (
+            patch.object(main.api_client, "get_race_data", return_value=response),
+            patch.object(main, "check_race_results_available", return_value=True),
+            patch.object(main, "check_quali_results_available", return_value=True),
+        ):
+            await main.get_race_details(call, main.RaceCallback(round=23))
+
+        call.message.edit_media.assert_awaited_once()
+        kwargs = call.message.edit_media.call_args.kwargs
+        media = kwargs["media"]
+        with Image.open(BytesIO(media.media.data)) as cover:
+            cover.load()
+            self.assertEqual(cover.size, (960, 720))
+        self.assertIn("16:00 МСК", media.caption)
+        buttons = [row[0].callback_data for row in kwargs["reply_markup"].inline_keyboard]
+        self.assertEqual(buttons, ["race_res:23", "quali_res:23", "races"])

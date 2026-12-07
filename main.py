@@ -2,6 +2,7 @@ import asyncio
 import os
 import logging
 import datetime
+import re
 from html import escape, unescape
 from dotenv import load_dotenv
 from aiohttp import web
@@ -17,7 +18,7 @@ from aiogram.exceptions import TelegramAPIError
 import db
 import scheduler
 import api_client
-from result_cards import render_result_card
+from result_cards import render_race_cover, render_result_card
 from constants import (
     COUNTRY_FLAGS,
     TIMING_LABELS,
@@ -64,6 +65,38 @@ class QualiResultsCallback(CallbackData, prefix="quali_res"):
     round: int
 
 
+async def show_text_panel(message, text, markup):
+    options = {"reply_markup": markup, "parse_mode": ParseMode.HTML, "disable_web_page_preview": True}
+    if isinstance(message, types.Message) and message.photo:
+        await message.answer(text, **options)
+        try:
+            await message.delete()
+        except TelegramAPIError:
+            await message.edit_reply_markup(reply_markup=None)
+    else:
+        await message.edit_text(text, **options)
+
+
+async def show_photo_panel(message, text, markup, renderer, *args):
+    plain_text = unescape(re.sub(r"<[^>]+>", "", text))
+    if len(plain_text.encode("utf-16-le")) // 2 <= 1024:
+        try:
+            png = await asyncio.to_thread(renderer, *args)
+            if png:
+                await message.edit_media(
+                    media=types.InputMediaPhoto(
+                        media=types.BufferedInputFile(png, filename="f1-card.png"),
+                        caption=text,
+                        parse_mode=ParseMode.HTML,
+                    ),
+                    reply_markup=markup,
+                )
+                return
+        except (OSError, ValueError, TelegramAPIError):
+            logging.exception("Could not display the F1 card")
+    await show_text_panel(message, text, markup)
+
+
 @router.message(CommandStart())
 async def cmd_start(message: types.Message):
     user = message.from_user
@@ -108,7 +141,7 @@ async def get_races(callback: types.CallbackQuery):
         builder.button(text="В меню", callback_data="to_menu")
         builder.adjust(3, 3, 3, 3, 3, 3, 3, 1)
 
-        await callback.message.edit_text("Гран-при этого сезона:", reply_markup=builder.as_markup())
+        await show_text_panel(callback.message, "Гран-при этого сезона:", builder.as_markup())
 
 
 def has_race_results(data: dict | None) -> bool:
@@ -184,11 +217,12 @@ async def get_race_details(callback: types.CallbackQuery, callback_data: RaceCal
 
     location = race["Circuit"]["Location"]
     circuit = race["Circuit"]
+    race_time = format_session_datetime(race["date"], race.get("time"))
     text = (
-        f"🏁 <a href='{race['url']}'>{race['raceName']}</a>\n"
-        f"📍 {location['locality']}, {location['country']}\n"
-        f"🏟 <a href='{circuit['url']}'>{circuit['circuitName']}</a>\n"
-        f"📅 Гонка: {format_session_datetime(race['date'], race.get('time'))}\n"
+        f"🏁 <a href='{escape(race['url'])}'>{escape(race['raceName'])}</a>\n"
+        f"📍 {escape(location['locality'])}, {escape(location['country'])}\n"
+        f"🏟 <a href='{escape(circuit['url'])}'>{escape(circuit['circuitName'])}</a>\n"
+        f"📅 Гонка: {race_time}\n"
     )
 
     sessions = [
@@ -221,16 +255,13 @@ async def get_race_details(callback: types.CallbackQuery, callback_data: RaceCal
         builder.button(text="Результаты квалификации", callback_data=QualiResultsCallback(round=round_number), style=ButtonStyle.PRIMARY)
     builder.button(text="Назад", callback_data="races")
     builder.adjust(1)
-    if isinstance(callback.message, types.Message) and callback.message.photo:
-        await callback.message.answer(text, reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-        try:
-            await callback.message.delete()
-        except TelegramAPIError:
-            await callback.message.edit_reply_markup(reply_markup=None)
-    elif callback.message:
-        await callback.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-
     await callback.answer()
+    if callback.message:
+        await show_photo_panel(
+            callback.message, text, builder.as_markup(), render_race_cover,
+            circuit.get("circuitId"), race["raceName"], circuit["circuitName"],
+            year, round_number, race_time,
+        )
 
 
 async def show_results(callback, race, year, round_number, qualifying, rows, text):
@@ -241,26 +272,10 @@ async def show_results(callback, race, year, round_number, qualifying, rows, tex
     if not callback.message:
         return
 
-    plain_text = unescape(text.replace("<b>", "").replace("</b>", ""))
-    if len(plain_text.encode("utf-16-le")) // 2 <= 1024:
-        try:
-            png = await asyncio.to_thread(
-                render_result_card, race["raceName"], int(race.get("season", year)),
-                round_number, qualifying, tuple(rows),
-            )
-            await callback.message.edit_media(
-                media=types.InputMediaPhoto(
-                    media=types.BufferedInputFile(png, filename="results.png"),
-                    caption=text,
-                    parse_mode=ParseMode.HTML,
-                ),
-                reply_markup=markup,
-            )
-            return
-        except (OSError, ValueError, TelegramAPIError):
-            logging.exception("Could not display the results card")
-
-    await callback.message.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+    await show_photo_panel(
+        callback.message, text, markup, render_result_card,
+        race["raceName"], int(race.get("season", year)), round_number, qualifying, tuple(rows),
+    )
 
 
 @router.callback_query(RaceResultsCallback.filter())
