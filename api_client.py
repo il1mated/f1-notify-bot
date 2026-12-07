@@ -44,12 +44,28 @@ async def get_race_data(year: int, round_num: int):
     return await _fetch()
 
 
+def _race_results_ttl(data: dict | None) -> float:
+    if isinstance(data, dict):
+        races = data.get("MRData", {}).get("RaceTable", {}).get("Races", [])
+        if races and races[0].get("Results"):
+            return 24.0
+    return 0.25
+
+
+def _quali_results_ttl(data: dict | None) -> float:
+    if isinstance(data, dict):
+        races = data.get("MRData", {}).get("RaceTable", {}).get("Races", [])
+        if races and races[0].get("QualifyingResults"):
+            return 24.0
+    return 0.25
+
+
 async def get_race_results(year: int, round_num: int):
     async def _fetch():
         return await _get(f"https://api.jolpi.ca/ergast/f1/{year}/{round_num}/results.json")
 
     if db.cache:
-        return await db.cache.get_or_fetch(f"results_{year}_{round_num}", _fetch, ttl_hours=0.25)
+        return await db.cache.get_or_fetch(f"results_{year}_{round_num}", _fetch, ttl_hours=_race_results_ttl)
     return await _fetch()
 
 
@@ -58,5 +74,5 @@ async def get_qualifying_results(year: int, round_num: int):
         return await _get(f"https://api.jolpi.ca/ergast/f1/{year}/{round_num}/qualifying.json")
 
     if db.cache:
-        return await db.cache.get_or_fetch(f"qualifying_{year}_{round_num}", _fetch, ttl_hours=0.25)
+        return await db.cache.get_or_fetch(f"qualifying_{year}_{round_num}", _fetch, ttl_hours=_quali_results_ttl)
     return await _fetch()

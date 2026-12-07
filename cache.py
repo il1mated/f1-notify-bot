@@ -14,7 +14,7 @@ class JolpicaCache:
     def __init__(self, pool: asyncpg.Pool):
         self.pool = pool
 
-    async def get(self, cache_key: str) -> dict | list | None:
+    async def get(self, cache_key: str, ignore_expiration: bool = False) -> dict | list | None:
         row = await self.pool.fetchrow(
             """
             SELECT payload, expires_at
@@ -26,7 +26,7 @@ class JolpicaCache:
         if row is None:
             return None
 
-        if row["expires_at"] <= datetime.now(timezone.utc):
+        if not ignore_expiration and row["expires_at"] <= datetime.now(timezone.utc):
             return None
 
         return json.loads(row["payload"])
@@ -58,17 +58,29 @@ class JolpicaCache:
             cached = await self.get(cache_key)
         except Exception:
             logger.exception("Cache read failed for %s", cache_key)
-            return await fetch_fn()
+            cached = None
 
         if cached is not None:
             return cached
 
-        fresh_data = await fetch_fn()
+        try:
+            fresh_data = await fetch_fn()
+        except Exception:
+            logger.exception("Fetch failed for %s, trying stale cache fallback", cache_key)
+            try:
+                stale = await self.get(cache_key, ignore_expiration=True)
+                if stale is not None:
+                    return stale
+            except Exception:
+                pass
+            raise
+
         if fresh_data is None:
             return None
 
+        actual_ttl = ttl_hours(fresh_data) if callable(ttl_hours) else ttl_hours
         try:
-            await self.set(cache_key, fresh_data, ttl_hours)
+            await self.set(cache_key, fresh_data, actual_ttl)
         except Exception:
             logger.exception("Cache write failed for %s", cache_key)
 

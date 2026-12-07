@@ -2,6 +2,7 @@ import asyncio
 import os
 import logging
 import datetime
+from html import escape, unescape
 from dotenv import load_dotenv
 from aiohttp import web
 
@@ -11,10 +12,12 @@ from aiogram.filters import CommandStart
 from aiogram.enums import ParseMode, ButtonStyle
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters.callback_data import CallbackData
+from aiogram.exceptions import TelegramAPIError
 
 import db
 import scheduler
 import api_client
+from result_cards import render_result_card
 from constants import (
     COUNTRY_FLAGS,
     TIMING_LABELS,
@@ -108,6 +111,62 @@ async def get_races(callback: types.CallbackQuery):
         await callback.message.edit_text("Гран-при этого сезона:", reply_markup=builder.as_markup())
 
 
+def has_race_results(data: dict | None) -> bool:
+    if not data or not isinstance(data, dict):
+        return False
+    races = data.get("MRData", {}).get("RaceTable", {}).get("Races", [])
+    return bool(races and races[0].get("Results"))
+
+
+def has_qualifying_results(data: dict | None) -> bool:
+    if not data or not isinstance(data, dict):
+        return False
+    races = data.get("MRData", {}).get("RaceTable", {}).get("Races", [])
+    return bool(races and races[0].get("QualifyingResults"))
+
+
+async def check_race_results_available(year: int, round_number: int, race: dict) -> bool:
+    if db.cache:
+        try:
+            cached = await db.cache.get(f"results_{year}_{round_number}", ignore_expiration=True)
+            if has_race_results(cached):
+                return True
+        except Exception:
+            pass
+
+    status = check_race_status(race["date"], race.get("time"))
+    if status == "":
+        return False
+
+    try:
+        data = await api_client.get_race_results(year, round_number)
+        return has_race_results(data)
+    except Exception:
+        return False
+
+
+async def check_quali_results_available(year: int, round_number: int, race: dict) -> bool:
+    if db.cache:
+        try:
+            cached = await db.cache.get(f"qualifying_{year}_{round_number}", ignore_expiration=True)
+            if has_qualifying_results(cached):
+                return True
+        except Exception:
+            pass
+
+    quali = race.get("Qualifying")
+    if quali and quali.get("date"):
+        status = check_race_status(quali["date"], quali.get("time"))
+        if status == "":
+            return False
+
+    try:
+        data = await api_client.get_qualifying_results(year, round_number)
+        return has_qualifying_results(data)
+    except Exception:
+        return False
+
+
 @router.callback_query(RaceCallback.filter())
 async def get_race_details(callback: types.CallbackQuery, callback_data: RaceCallback):
     round_number = callback_data.round
@@ -149,22 +208,66 @@ async def get_race_details(callback: types.CallbackQuery, callback_data: RaceCal
     if session_lines:
         text += "\n" + "\n".join(session_lines)
 
+    year = int(race.get("season", datetime.date.today().year))
+    has_race, has_quali = await asyncio.gather(
+        check_race_results_available(year, round_number, race),
+        check_quali_results_available(year, round_number, race),
+    )
+
     builder = InlineKeyboardBuilder()
-    if check_race_status(race["date"], race.get("time")) == "🏁":
+    if has_race:
         builder.button(text="Результаты гонки", callback_data=RaceResultsCallback(round=round_number), style=ButtonStyle.SUCCESS)
+    if has_quali:
         builder.button(text="Результаты квалификации", callback_data=QualiResultsCallback(round=round_number), style=ButtonStyle.PRIMARY)
     builder.button(text="Назад", callback_data="races")
     builder.adjust(1)
-    if callback.message:
+    if isinstance(callback.message, types.Message) and callback.message.photo:
+        await callback.message.answer(text, reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        try:
+            await callback.message.delete()
+        except TelegramAPIError:
+            await callback.message.edit_reply_markup(reply_markup=None)
+    elif callback.message:
         await callback.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
     await callback.answer()
 
 
+async def show_results(callback, race, year, round_number, qualifying, rows, text):
+    builder = InlineKeyboardBuilder()
+    builder.button(text="Назад", callback_data=RaceCallback(round=round_number))
+    markup = builder.as_markup()
+    await callback.answer()
+    if not callback.message:
+        return
+
+    plain_text = unescape(text.replace("<b>", "").replace("</b>", ""))
+    if len(plain_text.encode("utf-16-le")) // 2 <= 1024:
+        try:
+            png = await asyncio.to_thread(
+                render_result_card, race["raceName"], int(race.get("season", year)),
+                round_number, qualifying, tuple(rows),
+            )
+            await callback.message.edit_media(
+                media=types.InputMediaPhoto(
+                    media=types.BufferedInputFile(png, filename="results.png"),
+                    caption=text,
+                    parse_mode=ParseMode.HTML,
+                ),
+                reply_markup=markup,
+            )
+            return
+        except (OSError, ValueError, TelegramAPIError):
+            logging.exception("Could not display the results card")
+
+    await callback.message.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+
+
 @router.callback_query(RaceResultsCallback.filter())
 async def get_race_results_handler(callback: types.CallbackQuery, callback_data: RaceResultsCallback):
     round_number = callback_data.round
-    data = await api_client.get_race_results(datetime.date.today().year, round_number)
+    year = datetime.date.today().year
+    data = await api_client.get_race_results(year, round_number)
     if data is None:
         await callback.answer("Ошибка при загрузке данных, попробуйте позже", show_alert=True)
         return
@@ -177,28 +280,25 @@ async def get_race_results_handler(callback: types.CallbackQuery, callback_data:
     race = races[0]
     results = race["Results"]
 
-    text = f"🏆 Результаты: {race['raceName']}\n\n"
+    text = f"🏆 Результаты: {escape(race['raceName'])}\n\n"
+    rows = []
     for result in results[:10]:  # пока только топ10
-        position = result["position"]
+        position = str(result["position"])
         driver = result["Driver"]
         driver_name = f"{driver['givenName']} {driver['familyName']}"
         constructor = result["Constructor"]["name"]
-        time_info = result.get("Time", {}).get("time") or result.get("status", "")
-        text += f"<b>{position}. {driver_name}</b> ({constructor}) — {time_info}\n"
+        time_info = (result.get("Time") or {}).get("time") or result.get("status") or ""
+        rows.append((position, driver_name, constructor, time_info))
+        text += f"<b>{escape(position)}. {escape(driver_name)}</b> ({escape(constructor)}) — {escape(time_info)}\n"
 
-    builder = InlineKeyboardBuilder()
-    builder.button(text="Назад", callback_data=RaceCallback(round=round_number))
-    builder.adjust(1)
-
-    if callback.message:
-        await callback.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
-    await callback.answer()
+    await show_results(callback, race, year, round_number, False, rows, text)
 
 
 @router.callback_query(QualiResultsCallback.filter())
 async def get_qualifying_results_handler(callback: types.CallbackQuery, callback_data: QualiResultsCallback):
     round_number = callback_data.round
-    data = await api_client.get_qualifying_results(datetime.date.today().year, round_number)
+    year = datetime.date.today().year
+    data = await api_client.get_qualifying_results(year, round_number)
     if data is None:
         await callback.answer("Ошибка при загрузке данных, попробуйте позже", show_alert=True)
         return
@@ -211,21 +311,18 @@ async def get_qualifying_results_handler(callback: types.CallbackQuery, callback
     race = races[0]
     results = race["QualifyingResults"]
 
-    text = f"⏱ Квалификация: {race['raceName']}\n\n"
+    text = f"⏱ Квалификация: {escape(race['raceName'])}\n\n"
+    rows = []
     for result in results:
-        position = result["position"]
+        position = str(result["position"])
         driver = result["Driver"]
         driver_name = f"{driver['givenName']} {driver['familyName']}"
-        q3 = result.get("Q3") or result.get("Q2") or result.get("Q1", "")
-        text += f"<b>{position}. {driver_name} </b> — {q3}\n"
+        time_info = result.get("Q3") or result.get("Q2") or result.get("Q1") or ""
+        team = (result.get("Constructor") or {}).get("name") or ""
+        rows.append((position, driver_name, team, time_info))
+        text += f"<b>{escape(position)}. {escape(driver_name)}</b> — {escape(time_info)}\n"
 
-    builder = InlineKeyboardBuilder()
-    builder.button(text="Назад", callback_data=RaceCallback(round=round_number))
-    builder.adjust(1)
-
-    if callback.message:
-        await callback.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
-    await callback.answer()
+    await show_results(callback, race, year, round_number, True, rows, text)
 
 
 @router.callback_query(F.data == "to_menu")

@@ -1,0 +1,77 @@
+from datetime import datetime
+from io import BytesIO
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from PIL import Image
+
+import main
+
+
+class ResultCardsTest(unittest.IsolatedAsyncioTestCase):
+    async def test_results_buttons_attach_png_and_keep_caption(self):
+        for qualifying in (False, True):
+            with self.subTest(qualifying=qualifying):
+                fields = {"Q1": "1:30.000", "Q2": "1:29.000", "Q3": "1:28.000"} if qualifying else {
+                    "Time": {"time": "1:27:36.635"},
+                }
+                result = {
+                    "position": "1",
+                    "Driver": {"givenName": "Max", "familyName": "Verstappen"},
+                    "Constructor": {"name": "Red Bull Racing"},
+                    **fields,
+                }
+                key = "QualifyingResults" if qualifying else "Results"
+                race = {"raceName": "Abu Dhabi Grand Prix", key: [result]}
+                response = {"MRData": {"RaceTable": {"Races": [race]}}}
+                call = AsyncMock()
+                handler = main.get_qualifying_results_handler if qualifying else main.get_race_results_handler
+                callback_type = main.QualiResultsCallback if qualifying else main.RaceResultsCallback
+                endpoint = "get_qualifying_results" if qualifying else "get_race_results"
+                with patch.object(main.api_client, endpoint, return_value=response):
+                    await handler(call, callback_type(round=23))
+
+                call.answer.assert_awaited_once()
+                call.message.edit_media.assert_awaited_once()
+                call.message.edit_text.assert_not_awaited()
+                kwargs = call.message.edit_media.call_args.kwargs
+                media = kwargs["media"]
+                with Image.open(BytesIO(media.media.data)) as png:
+                    png.load()
+                    self.assertEqual(png.format, "PNG")
+                    self.assertEqual(png.width, 960)
+                self.assertIn("Max Verstappen", media.caption)
+                self.assertIn("1:28.000" if qualifying else "1:27:36.635", media.caption)
+                self.assertEqual(kwargs["reply_markup"].inline_keyboard[0][0].callback_data, "race:23")
+
+    async def test_back_from_photo_restores_race_details(self):
+        call = AsyncMock()
+        call.message = main.types.Message(
+            message_id=1,
+            date=datetime.now(),
+            chat=main.types.Chat(id=1, type="private"),
+            photo=[main.types.PhotoSize(file_id="photo", file_unique_id="1", width=960, height=996)],
+        )
+        race = {
+            "raceName": "Abu Dhabi Grand Prix",
+            "date": "2026-12-06",
+            "url": "https://example.com/race",
+            "Circuit": {
+                "circuitName": "Yas Marina",
+                "url": "https://example.com/circuit",
+                "Location": {"locality": "Abu Dhabi", "country": "UAE"},
+            },
+        }
+        response = {"MRData": {"RaceTable": {"Races": [race]}}}
+        with (
+            patch.object(main.api_client, "get_race_data", return_value=response),
+            patch.object(main, "check_race_results_available", return_value=True),
+            patch.object(main, "check_quali_results_available", return_value=True),
+            patch.object(main.types.Message, "answer", new_callable=AsyncMock) as answer,
+            patch.object(main.types.Message, "delete", new_callable=AsyncMock) as delete,
+        ):
+            await main.get_race_details(call, main.RaceCallback(round=23))
+
+        answer.assert_awaited_once()
+        self.assertIn("Yas Marina", answer.call_args.args[0])
+        delete.assert_awaited_once()
