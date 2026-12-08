@@ -18,7 +18,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 import db
 import scheduler
 import api_client
-from result_cards import render_help_cover, render_race_cover, render_result_card, render_summary_cover
+from result_cards import gap_to_pole, render_help_cover, render_race_cover, render_result_card, render_summary_cover
 from constants import (
     COUNTRY_FLAGS,
     TIMING_LABELS,
@@ -342,8 +342,9 @@ async def get_race_results_handler(callback: types.CallbackQuery, callback_data:
         driver = result["Driver"]
         driver_name = f"{driver['givenName']} {driver['familyName']}"
         constructor = result["Constructor"]["name"]
+        team = result["Constructor"].get("constructorId") or constructor
         time_info = (result.get("Time") or {}).get("time") or result.get("status") or ""
-        rows.append((position, driver_name, constructor, time_info))
+        rows.append((position, driver["givenName"], driver["familyName"], team, time_info))
         text += f"<b>{escape(position)}. {escape(driver_name)}</b> ({escape(constructor)}) — {escape(time_info)}\n"
 
     await show_results(callback, race, year, round_number, False, rows, text)
@@ -368,13 +369,16 @@ async def get_qualifying_results_handler(callback: types.CallbackQuery, callback
 
     text = f"<b>Квалификация: {escape(race['raceName'])}</b>\n\n"
     rows = []
-    for result in results:
+    pole_time = results[0].get("Q3") or ""
+    for index, result in enumerate(results):
         position = str(result["position"])
         driver = result["Driver"]
         driver_name = f"{driver['givenName']} {driver['familyName']}"
         time_info = result.get("Q3") or result.get("Q2") or result.get("Q1") or ""
-        team = (result.get("Constructor") or {}).get("name") or ""
-        rows.append((position, driver_name, team, time_info))
+        constructor = result.get("Constructor") or {}
+        team = constructor.get("constructorId") or constructor.get("name") or ""
+        gap = gap_to_pole(result["Q3"], pole_time) if index and pole_time and result.get("Q3") else time_info
+        rows.append((position, driver["givenName"], driver["familyName"], team, gap))
         text += f"<b>{escape(position)}. {escape(driver_name)}</b> — {escape(time_info)}\n"
 
     await show_results(callback, race, year, round_number, True, rows, text)
